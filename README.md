@@ -48,6 +48,43 @@ cmake --build build
 
 `cmake --build` 的 **POST_BUILD** 会自动跑 `windeployqt`，把 Qt 运行库拷到 exe 旁，正常情况下直接双击 `build\AOSimulator.exe` 即可。
 
+## MQTT 设备农场模式（多设备并发上报）
+
+无界面模式：模拟 N 台设备**各持一条独立 MQTT 连接**直连 broker 并发上报，
+每台自带遗嘱（retain），错相启动避免同一瞬间建 N 条连接。
+复用 AoMonitor 的手写 MQTT 客户端（`mqttclient.h/.cpp`）+ `devicefarm.h/.cpp` 设备农场。
+
+```bash
+# 基本用法：3 台设备，每台 200ms 一帧，轮转发布
+./build/AOSimulator.exe --mqtt 192.168.5.50:1883 --devices 3 --interval 200
+
+# 遗嘱（LWT）演示：8 秒后设备 1 模拟崩溃（不发 DISCONNECT，broker 代发 offline）
+./build/AOSimulator.exe --mqtt 192.168.5.50:1883 --devices 3 --kill-after 8 --kill-index 1
+```
+
+Topic 布局：
+
+```
+ao/aosim-dev-<i>/light    {"ts":"...","device":"aosim-dev-i","ao":2048}   QoS1
+ao/aosim-dev-<i>/status   online / offline（retain；offline 由 broker 遗嘱代发）
+```
+
+统计行（5s 一条）：`up n/N` 在线设备数、`published` 已确认（收到 PUBACK）的数据消息数、
+`cached` 离线缓存总量、`inflight` 在途未确认帧数。
+
+### 联调三场景（Mosquitto @ Ubuntu VM 192.168.5.50，全部实测）
+
+| 场景 | 操作 | 预期 |
+|---|---|---|
+| 多设备并发 | `--devices 3` + `mosquitto_sub -t 'ao/#' -v` | 三台错相上报，10 秒 ~127 条全到 |
+| 遗嘱检测 | `--kill-after 8 --kill-index 1` | `status: online → offline（broker 代发）→ online（3s 自动重连）` |
+| 离线缓存+补发 | 中途 `pkill mosquitto` 再重启 | 停机期 cached 涨到 191；恢复后 3s 内 3 台重连、191→0 排空补发 |
+| 数据落库 | `python tools/mqtt_to_db.py --backend sqlite\|mysql` | 订阅 `ao/+/light`，批量写 `light_log`，三设备行数均衡；详见 `MQTT多设备并发测试手顺.md` 场景 4 |
+
+注意：`mosquitto_sub` 输出重定向到文件时是全缓冲，`timeout` 杀进程会丢缓冲——
+联调抓日志要加 `stdbuf -oL`，否则会误判"没收到消息"。
+
+
 如果还是报错，多半是 **PATH 上有别的软件自带的旧版 Qt** 抢先被加载。本机就有实例：
 `C:\Program Files\010 Editor` 在系统 PATH 里，自带 **Qt 6.4.3** 的 `Qt6Core.dll`，
 而本工程用 **6.8.3**，于是加载时报

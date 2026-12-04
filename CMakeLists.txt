@@ -13,6 +13,10 @@ qt_add_executable(AOSimulator
     mainwindow.ui
     simulator.cpp
     simulator.h
+    devicefarm.cpp
+    devicefarm.h
+    mqttclient.cpp
+    mqttclient.h
 )
 
 qt_add_translations(
@@ -60,6 +64,8 @@ if(WIN32)
     get_filename_component(_qt_bin_dir "${_qmake_exe}" DIRECTORY)
     find_program(WINDEPLOYQT_EXECUTABLE windeployqt HINTS "${_qt_bin_dir}" NO_DEFAULT_PATH)
     if(WINDEPLOYQT_EXECUTABLE)
+        # 每个可执行目标都要部署：build/ 与 build-cov/ 各自独立，
+        # 只挂在 AOSimulator 上时，"只编测试目标"的目录不会有 DLL → 0xc0000139。
         add_custom_command(TARGET AOSimulator POST_BUILD
             COMMAND "${WINDEPLOYQT_EXECUTABLE}"
                     --no-translations          # 本工程不依赖 .qm
@@ -67,6 +73,14 @@ if(WIN32)
                     --no-system-d3d-compiler
                     "$<TARGET_FILE:AOSimulator>"
             COMMENT "windeployqt: 把 Qt 运行库部署到 exe 旁（防止 PATH 上其他软件的 Qt 抢占）"
+            VERBATIM)
+        add_custom_command(TARGET aosimulator_tests POST_BUILD
+            COMMAND "${WINDEPLOYQT_EXECUTABLE}"
+                    --no-translations
+                    --no-opengl-sw
+                    --no-system-d3d-compiler
+                    "$<TARGET_FILE:aosimulator_tests>"
+            COMMENT "windeployqt: 部署 aosimulator_tests 的 Qt 运行库到 exe 旁"
             VERBATIM)
     else()
         message(WARNING "未找到 windeployqt，exe 运行时将依赖 PATH 上的 Qt DLL")

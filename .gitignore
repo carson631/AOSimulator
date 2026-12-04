@@ -30,6 +30,7 @@ moc_*.cpp
 ui_*.h
 qrc_*.cpp
 Thumbs.db
+*.db
 *.res
 *.rc
 /.qmake.cache
@@ -82,3 +83,6 @@ CMakeLists.txt.user*
 .uic/
 /build*/
 /.qtcreator/
+
+# release artifacts
+*.zip
