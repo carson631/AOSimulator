@@ -1,10 +1,13 @@
 #include "mainwindow.h"
 #include "devicefarm.h"
+#include "modbusslaveserver.h"
 
 #include <QApplication>
 #include <QLocale>
 #include <QTranslator>
 #include <QCommandLineParser>
+
+#include <cstdio>
 
 int main(int argc, char *argv[])
 {
@@ -24,7 +27,8 @@ int main(int argc, char *argv[])
     // 走 QCommandLineParser 解析，--kill-after/--kill-index 用于遗嘱（LWT）演示。
     QCommandLineParser parser;
     parser.setApplicationDescription(
-        QStringLiteral("光照模拟器：TCP 模式（默认窗口）或 MQTT 设备农场模式"));
+        QStringLiteral("光照模拟器：图形界面含 TCP 推流(Modbus帧)/MQTT 农场/Modbus RTU/TCP 从站；"
+                       "命令行可无界面跑 MQTT 农场或 Modbus 从站"));
     parser.addHelpOption();
     QCommandLineOption mqttOpt(QStringList() << "mqtt",
         QStringLiteral("MQTT broker 地址 host:port（给此选项即进入无界面设备农场模式）"),
@@ -37,8 +41,38 @@ int main(int argc, char *argv[])
         QStringLiteral("N 秒后对指定设备模拟崩溃（不发 DISCONNECT）"), QStringLiteral("sec"), QStringLiteral("0"));
     QCommandLineOption killIdxOpt(QStringList() << "kill-index",
         QStringLiteral("崩溃的设备序号（默认 0）"), QStringLiteral("i"), QStringLiteral("0"));
-    parser.addOptions({mqttOpt, devicesOpt, intervalOpt, killAfterOpt, killIdxOpt});
+    QCommandLineOption modbusOpt(QStringList() << "modbus",
+        QStringLiteral("Modbus RTU 从站监听端口（给此选项即进入无界面从站模式，默认 9502）"),
+        QStringLiteral("port"));
+    QCommandLineOption slaveIdOpt(QStringList() << "slave-id",
+        QStringLiteral("Modbus 从站地址 1~247（默认 1）"), QStringLiteral("id"), QStringLiteral("1"));
+    QCommandLineOption mbapOpt(QStringList() << "mbap",
+        QStringLiteral("配合 --modbus：走标准 Modbus TCP（7B MBAP 头），默认 RTU over TCP"));
+    QCommandLineOption autostartOpt(QStringList() << "autostart",
+        QStringLiteral("GUI 启动后按当前模式自动开始（脚本化验证用）"));
+    parser.addOptions({mqttOpt, devicesOpt, intervalOpt, killAfterOpt, killIdxOpt,
+                       modbusOpt, slaveIdOpt, mbapOpt, autostartOpt});
     parser.process(a);
+
+    // Modbus RTU over TCP 从站：AOMonitor 主站轮询 → 这里回 03 响应
+    if (parser.isSet(modbusOpt)) {
+        ModbusSlaveServer::Config cfg;
+        const QString mv = parser.value(modbusOpt).trimmed();
+        const int colon = mv.lastIndexOf(QLatin1Char(':'));
+        const quint16 port = (colon >= 0 ? mv.mid(colon + 1) : mv).toUShort();
+        cfg.port = port > 0 ? port : 9502;
+        cfg.slaveId = static_cast<quint8>(qBound(1, parser.value(slaveIdOpt).toInt(), 247));
+        cfg.mbap = parser.isSet(mbapOpt);
+
+        ModbusSlaveServer server(cfg);
+        QObject::connect(&server, &ModbusSlaveServer::log, &a, [](const QString &line) {
+            fprintf(stdout, "%s\n", line.toUtf8().constData());
+            fflush(stdout);
+        });
+        if (!server.listen())
+            return 1;
+        return QApplication::exec();
+    }
 
     if (parser.isSet(mqttOpt)) {
         DeviceFarm::Config cfg;
@@ -52,13 +86,23 @@ int main(int argc, char *argv[])
         cfg.killIndex    = parser.value(killIdxOpt).toInt();
 
         DeviceFarm farm(cfg);
+        QObject::connect(&farm, &DeviceFarm::log, &a, [](const QString &line) {
+            fprintf(stdout, "%s\n", line.toUtf8().constData());
+            fflush(stdout);
+        });
+        QObject::connect(&farm, &DeviceFarm::statsReady, &a,
+                         [](const DeviceFarm::Stats &s) {
+            fprintf(stdout, "[farm] stats: up %d/%d  published %lld  cached %d  inflight %d\n",
+                    s.up, s.total, s.published, s.cached, s.inflight);
+            fflush(stdout);
+        });
         farm.start();
         return QApplication::exec();
     }
 
     MainWindow w;
     w.show();
-    if (a.arguments().contains(QStringLiteral("--autostart")))
+    if (parser.isSet(autostartOpt))
         w.startWithDefaults();
     return QApplication::exec();
 }

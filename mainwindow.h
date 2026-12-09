@@ -3,6 +3,7 @@
 
 #include <QMainWindow>
 #include "simulator.h"
+#include "devicefarm.h"
 
 QT_BEGIN_NAMESPACE
 namespace Ui {
@@ -15,6 +16,9 @@ class QComboBox;
 class QPushButton;
 class QLabel;
 class QListWidget;
+class QLineEdit;
+class QWidget;
+class ModbusSlaveServer;
 
 class MainWindow : public QMainWindow
 {
@@ -33,23 +37,61 @@ public:
 private slots:
     void onStart();
     void onStop();
+    void onModeChanged(int idx);
     void onStatus(const QString &msg);
+    void onFarmLog(const QString &line);
+    void onFarmStats(const DeviceFarm::Stats &s);
+    void onModbusLog(const QString &line);
+    void onAoGenerated();                 // 从站定时取 AO：按当前波形算一个值
 
 private:
+    enum class Mode { TcpPush = 0, MqttFarm, ModbusRtu, ModbusTcp };
+
     void buildUi();
+    void clearBackend();                  // 停掉并释放当前模式后端
+    bool startTcpPush();
+    bool startMqttFarm();
+    bool startModbus(bool mbap);
+    void setRunningUi(bool running);
+    void appendLog(const QString &line);
+    qint64 waveSample();                  // GUI 波形采样（给 Modbus 从站 AO 用）
 
     Ui::MainWindow *ui;
     SimulatorCore *m_core;
 
+    // 三种后端互斥，同一时刻只有一个在跑
+    DeviceFarm *m_farm = nullptr;
+    ModbusSlaveServer *m_slave = nullptr;
+
+    Mode m_mode = Mode::TcpPush;
+    bool m_running = false;
+    QElapsedTimer m_waveClock;
+
+    // ---- 通用控件 ----
+    QComboBox *m_modeCombo = nullptr;
     QSpinBox *m_port = nullptr;
     QSpinBox *m_interval = nullptr;
     QComboBox *m_wave = nullptr;
     QComboBox *m_fault = nullptr;
+    QSpinBox *m_slaveId = nullptr;
     QPushButton *m_btnStart = nullptr;
     QPushButton *m_btnStop = nullptr;
     QLabel *m_lblClients = nullptr;
     QLabel *m_lblFrames = nullptr;
     QLabel *m_lblBad = nullptr;
     QListWidget *m_log = nullptr;
+
+    // ---- MQTT 农场参数 ----
+    QLineEdit *m_brokerHost = nullptr;
+    QSpinBox *m_brokerPort = nullptr;
+    QSpinBox *m_devices = nullptr;
+
+    // ---- 各模式参数容器（按模式互斥显示）----
+    QWidget *m_panelTcp = nullptr;
+    QWidget *m_panelMqtt = nullptr;
+    QWidget *m_panelModbus = nullptr;
+
+    qint64 m_frames = 0;                  // 统一统计：已发帧/请求
+    qint64 m_bad = 0;                     // 统一统计：坏帧
 };
 #endif // MAINWINDOW_H

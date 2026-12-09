@@ -1,20 +1,35 @@
-# AOSimulator — STM32 串口帧模拟器
+# AOSimulator — 光照采集模拟器（TCP / MQTT / Modbus）
 
-没有硬件时，用它模拟 STM32 按 `$DATA,<AO>#` 协议持续发帧，用来联调/压测上位机（AOMonitor、SerialMonitor 等），并可**主动注入坏帧**验证解析鲁棒性。
+没有硬件时，用它模拟 STM32 光照采集，联调/压测上位机 AOMonitor。**一个图形界面集成四种工作模式**，也可命令行无界面跑 MQTT 农场或 Modbus 从站。
 
 ![运行中](docs/ui-running.png)
 
-## 协议
+## 图形界面的四种模式
 
-与 STM32 `9-2 串口发送+接收` 工程一致，逐字节对齐：
+顶部「工作模式」下拉切换，切模式前需先停止当前模式：
+
+| 模式 | 角色 | 对应上位机配置 | 用途 |
+|---|---|---|---|
+| 1 · TCP 推流（Modbus RTU 帧） | 从站**主动推** | 数据源 TCP + 链路 RTU，**不必点轮询** | 看实时波形；最省事 |
+| 2 · MQTT 设备农场 | N 台设备连 broker | AOMonitor 网关卡片订阅 / `mosquitto_sub` | 多设备并发、LWT、离线补发 |
+| 3 · Modbus RTU 从站 | 被动应答（RTU over TCP） | 数据源 TCP + 链路 RTU，**要点轮询** | 测主站轮询/超时重发 |
+| 4 · Modbus TCP 从站 | 被动应答（MBAP） | 数据源 TCP + 链路 TCP/MBAP，**要点轮询** | 测标准 Modbus TCP |
+
+模式 1 与模式 3/4 的区别：**推流不用轮询，从站必须轮询**。之前截图里「全是异常和坏帧」的根因就是拿老 ASCII 推流接到了 Modbus 解析器——现在推流也发 Modbus 帧，两种都对得上。
+
+## 协议（TCP 推流模式）
+
+Modbus RTU `03` 读保持寄存器**响应帧**，7 字节，CRC16(0xA001)：
 
 ```
-$DATA,<0~4095>#\r\n        例：$DATA,2048#\r\n
+| 从站地址 | 0x03 | 0x02 | AO高 | AO低 | CRC低 | CRC高 |
+例：01 03 02 08 00 BF 84       （AO=2048）
 ```
 
+- 从站地址默认 1（界面可改 1~247）
 - 默认 200ms 一帧（可调 10~5000ms）
 - TCP 服务端，默认监听 `127.0.0.1:9000`（只绑本机，免防火墙弹窗）
-- 协议解析端（AOMonitor `FrameParser`）一行都不用改
+- 用 `ModbusRtuParser::buildReadResponse` 组帧，与 AOMonitor 解析端 CRC 逐位一致
 
 ## 波形模式
 
@@ -25,14 +40,29 @@ $DATA,<0~4095>#\r\n        例：$DATA,2048#\r\n
 | 阶跃 | 每 5 秒在 500/3500 跳变 | 模拟开关灯，验证跳变处理 |
 | 正弦+噪声 | 正弦 ±100 随机抖动 | 验证滤波/降采样 |
 
-## 坏帧注入模式
+## 坏帧注入模式（TCP 推流模式）
 
 | 模式 | 行为 | 考察解析器什么 |
 |---|---|---|
-| 半包 | 一帧拆两次写，间隔 50ms | 半包缓冲、等下一批数据 |
-| 粘包 | 攒 3 帧一次性写出 | 一包多帧切分 |
-| 垃圾前缀 | 每帧前混 5 字节垃圾 | 帧头前垃圾丢弃 |
-| 空值帧 | 发 `$DATA,#\r\n` | 非法帧丢弃不崩溃、不显示脏数据 |
+| 半包 | 7 字节帧拆两次写（前 3 + 后 4），间隔 50ms | 半包缓冲、等下一批数据 |
+| 粘包 | 攒 3 帧（21 字节）一次性写出 | 一包多帧切分 |
+| 垃圾前缀 | 每帧前混 5 字节垃圾 | 失步后重新同步 |
+| 坏 CRC 帧 | 正常帧末字节翻转，CRC 必错 | CRC 失败静默丢弃，不显示脏数据 |
+
+## 命令行（无界面）
+
+GUI 四模式都能点。命令行保留两种适合脚本化的模式：
+
+```bash
+# MQTT 设备农场
+./build/AOSimulator.exe --mqtt 192.168.5.50:1883 --devices 3 --interval 200
+# Modbus RTU over TCP 从站
+./build/AOSimulator.exe --modbus 9502 --slave-id 1
+# Modbus TCP（MBAP）从站
+./build/AOSimulator.exe --modbus 9502 --slave-id 1 --mbap
+# GUI 启动即按当前模式开始（默认模式 1 推流）
+./build/AOSimulator.exe --autostart
+```
 
 ## 构建 / 运行
 

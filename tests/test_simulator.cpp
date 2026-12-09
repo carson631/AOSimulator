@@ -7,6 +7,7 @@
 
 #include "simulator.h"
 #include "mainwindow.h"
+#include "modbusrtu.h"
 
 /*
  * 测试策略：不做 mock，全部走真实 TCP 环回（127.0.0.1）。
@@ -63,10 +64,18 @@ QByteArray TestSimulator::drain(QTcpSocket *s)
 
 void TestSimulator::makeFrameFormat()
 {
-    // 必须与 STM32 9-2 工程逐字节一致：$DATA,<值>#\r\n
-    QCOMPARE(SimulatorCore::makeFrame(2048), QByteArray("$DATA,2048#\r\n"));
-    QCOMPARE(SimulatorCore::makeFrame(0), QByteArray("$DATA,0#\r\n"));
-    QCOMPARE(SimulatorCore::makeFrame(4095), QByteArray("$DATA,4095#\r\n"));
+    // Modbus RTU 03 响应帧：addr | 03 | 02 | AO高 | AO低 | CRC低 | CRC高 = 7B
+    QCOMPARE(SimulatorCore::makeFrame(2048), QByteArray::fromHex("0103020800BF84"));
+    QCOMPARE(SimulatorCore::makeFrame(0),    QByteArray::fromHex("0103020000B844"));
+    QCOMPARE(SimulatorCore::makeFrame(4095), QByteArray::fromHex("0103020FFFFDF4"));
+    // 从站地址可变
+    QCOMPARE(SimulatorCore::makeFrame(2048, 7), QByteArray::fromHex("07030208003784"));
+    // CRC 必须自洽
+    for (qint64 v : {qint64(0), qint64(2048), qint64(4095)}) {
+        const QByteArray f = SimulatorCore::makeFrame(v);
+        QCOMPARE(f.size(), 7);
+        QVERIFY(ModbusRtuParser::validCrc(f));
+    }
 }
 
 void TestSimulator::nextSampleRanges()
@@ -151,12 +160,13 @@ void TestSimulator::framesOnWireConstant()
     QTest::qWait(400);
 
     const QByteArray data = drain(c);
-    const int framesOnWire = data.count("$DATA,");
+    const QByteArray one = SimulatorCore::makeFrame(2048);   // 0103020800BF84
+    const int framesOnWire = data.size() / one.size();
     QVERIFY2(framesOnWire >= 5, qPrintable(QStringLiteral("只收到 %1 帧").arg(framesOnWire)));
 
-    // 恒值 2048 → 每帧固定 13 字节，整条流必须是它整除
-    QCOMPARE(data.size(), framesOnWire * 13);
-    QCOMPARE(data.left(13), QByteArray("$DATA,2048#\r\n"));
+    // 恒值 2048 → 每帧固定 7 字节，整条流必须是它整除
+    QCOMPARE(data.size(), framesOnWire * 7);
+    QCOMPARE(data.left(7), one);
     // 收发计数允许在边界差 1-2 帧（最后几个 tick 可能还在缓冲区）
     QVERIFY(qAbs(framesOnWire - int(core.framesSent())) <= 2);
 
@@ -217,8 +227,8 @@ void TestSimulator::stickyBurstsOfThree()
 
     QVERIFY2(chunks.size() >= 2, qPrintable(QStringLiteral("只收到 %1 次读取").arg(chunks.size())));
     for (int size : chunks) {
-        QCOMPARE(size % 13, 0);       // 整帧的整数倍
-        QVERIFY2(size >= 39, qPrintable(QStringLiteral("出现非粘包的碎包: %1 字节").arg(size)));
+        QCOMPARE(size % 7, 0);        // 整帧的整数倍
+        QVERIFY2(size >= 21, qPrintable(QStringLiteral("出现非粘包的碎包: %1 字节").arg(size)));
     }
 
     core.stop();
@@ -237,28 +247,22 @@ void TestSimulator::garbagePrefix()
     QTest::qWait(500);
 
     const QByteArray data = drain(c);
-    static const QRegularExpression frameRe(QStringLiteral("\\$DATA,\\d+#\\r\\n"));
+    const QByteArray frame = SimulatorCore::makeFrame(2048);   // 恒值帧，7B
 
+    // 二进制帧不能用正则，改为扫描：遇到 7 字节合法帧就计一帧并跳过，
+    // 其余字节应为垃圾（5 字节 × 帧数）。
     int frames = 0;
-    auto it = frameRe.globalMatch(QString::fromLatin1(data));
-    while (it.hasNext()) {
-        it.next();
-        ++frames;
+    QByteArray rest;
+    for (int i = 0; i < data.size();) {
+        if (i + 7 <= data.size() && data.mid(i, 7) == frame) {
+            ++frames;
+            i += 7;
+        } else {
+            rest += data[i];
+            ++i;
+        }
     }
     QVERIFY2(frames >= 3, qPrintable(QStringLiteral("只收到 %1 帧").arg(frames)));
-
-    // 把完整帧全部剔除，剩下的应该正好是 5 字节 × 帧数 的垃圾
-    // 注意：QByteArray 没有 replace(QRegularExpression) 重载（那是 QString 的），
-    // 只能按匹配区间手工裁剪。
-    QByteArray rest;
-    int last = 0;
-    auto it2 = frameRe.globalMatch(QString::fromLatin1(data));
-    while (it2.hasNext()) {
-        const auto m = it2.next();
-        rest += data.mid(last, m.capturedStart() - last);
-        last = m.capturedEnd();
-    }
-    rest += data.mid(last);
     QCOMPARE(rest.size(), frames * 5);
 
     static const QByteArray pool("abcdefABCDEF0123456789xyz");
@@ -273,7 +277,7 @@ void TestSimulator::emptyValueFrame()
 {
     SimulatorCore core;
     core.setWaveform(WaveMode::Constant);
-    core.setFaultMode(FaultMode::EmptyValue);
+    core.setFaultMode(FaultMode::BadCrc);
     core.start(9306, 60);
 
     QTcpSocket *c = connectTo(9306);
@@ -281,8 +285,14 @@ void TestSimulator::emptyValueFrame()
     QTest::qWait(400);
 
     const QByteArray data = drain(c);
-    QVERIFY2(data.count("$DATA,#\r\n") >= 3,
-             qPrintable(QStringLiteral("坏帧数不足: %1").arg(data.count("$DATA,#\r\n"))));
+    // 7 字节一帧，CRC 全错：结构对但 validCrc 必须为 false
+    QVERIFY2(data.size() >= 21, qPrintable(QStringLiteral("坏帧数不足: %1 字节").arg(data.size())));
+    QCOMPARE(data.size() % 7, 0);
+    for (int i = 0; i + 7 <= data.size(); i += 7) {
+        const QByteArray f = data.mid(i, 7);
+        QVERIFY(!ModbusRtuParser::validCrc(f));
+        QCOMPARE(static_cast<quint8>(f[1]), quint8(0x03));
+    }
     QCOMPARE(core.framesSent(), qint64(0));       // 没有产生任何有效帧
     QVERIFY(core.badFramesSent() >= 3);
 
