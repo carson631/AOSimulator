@@ -1,6 +1,6 @@
 # AOSimulator — 光照采集模拟器（TCP / MQTT / Modbus / UDP）
 
-没有硬件时，用它模拟 STM32 光照采集，联调/压测上位机 AOMonitor。**一个图形界面集成五种工作模式**，也可命令行无界面跑 MQTT 农场、Modbus 从站或 UDP 多通道推流。
+没有硬件时，用它模拟 STM32 光照采集，联调/压测上位机 AOMonitor。**一个图形界面集成六种工作模式**，也可命令行无界面跑 MQTT 农场、Modbus 从站、UDP 多通道或多端口推流。
 
 ![运行中](docs/ui-running.png)
 
@@ -13,7 +13,7 @@
 
 解压后双击 `AOSimulator.exe` 即可，Qt 运行库已随包。
 
-## 图形界面的五种模式
+## 图形界面的六种模式
 
 顶部「工作模式」下拉切换，切模式前需先停止当前模式：
 
@@ -23,10 +23,11 @@
 | 2 · MQTT 设备农场 | N 台设备连 broker | AOMonitor 网关卡片订阅 / `mosquitto_sub` | 多设备并发、LWT、离线补发 |
 | 3 · Modbus RTU 从站 | 被动应答（RTU over TCP，**默认端口 9502**） | 数据源 TCP + 链路 RTU，**要点轮询** | 测主站轮询/超时重发 |
 | 4 · Modbus TCP 从站 | 被动应答（MBAP，**默认端口 9503**） | 数据源 TCP + 链路 TCP/MBAP，**要点轮询** | 测标准 Modbus TCP |
-| 5 · UDP 多通道推流 | 8 通道**主动推** UDP | AOMonitor「多通道 UDP 采集」卡片点启动 | 多通道并发、过滤/加工/入库 |
+| 5 · UDP 多通道推流 | 8 通道**主动推** UDP | AOMonitor「UDP多通道」+ 卡片点启动 | 多通道并发、过滤/加工/入库 |
+| 6 · UDP 多端口推流 | N 端口（默认 9001~9010）**各 1 通道** | AOMonitor「UDP多端口」+ 卡片点启动 | 一端口一路的并发采集，10 路波形 |
 
 模式 3/4 共用同一个参数面板，**监听端口随模式自动切**（RTU→9502、MBAP→9503），手填过的端口不会被覆盖。
-启动时想直接落到某个模式，用 `--mode N`（1~5，配合 `--autostart` 可脚本化跑起来）。
+启动时想直接落到某个模式，用 `--mode N`（1~6，配合 `--autostart` 可脚本化跑起来）。
 
 模式 1 与模式 3/4 的区别：**推流不用轮询，从站必须轮询**。之前截图里「全是异常和坏帧」的根因就是拿老 ASCII 推流接到了 Modbus 解析器——现在推流也发 Modbus 帧，两种都对得上。
 
@@ -70,7 +71,7 @@ Modbus RTU `03` 读保持寄存器**响应帧**，7 字节，CRC16(0xA001)：
 
 ## 命令行（无界面）
 
-GUI 五模式都能点。命令行保留适合脚本化的三种：
+GUI 六模式都能点。命令行保留适合脚本化的几种：
 
 ```bash
 # MQTT 设备农场
@@ -81,9 +82,11 @@ GUI 五模式都能点。命令行保留适合脚本化的三种：
 ./build/AOSimulator.exe --modbus --slave-id 1 --mbap
 # UDP 多通道推流（8 通道，100ms 一拍 → AOMonitor 的 9001 端口）
 ./build/AOSimulator.exe --udp 127.0.0.1:9001 --udp-channels 8 --udp-interval 100
+# UDP 多端口推流（每端口 1 通道，默认 9001~9010 → AOMonitor 的「UDP多端口」）
+./build/AOSimulator.exe --udp-multi 127.0.0.1:9001 --udp-port-count 10 --udp-interval 100
 # GUI 启动即按当前模式开始（默认模式 1 推流）
 ./build/AOSimulator.exe --autostart
-# GUI 直接落到指定模式（1 TCP推流 / 2 MQTT农场 / 3 Modbus RTU从站 / 4 Modbus TCP从站 / 5 UDP多通道）
+# GUI 直接落到指定模式（1 TCP推流 / 2 MQTT农场 / 3 Modbus RTU从站 / 4 Modbus TCP从站 / 5 UDP多通道 / 6 UDP多端口）
 ./build/AOSimulator.exe --mode 3
 ```
 

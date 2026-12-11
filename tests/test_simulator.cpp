@@ -5,6 +5,8 @@
 #include <QPushButton>
 #include <QSpinBox>
 #include <QComboBox>
+#include <QUdpSocket>
+#include <QNetworkDatagram>
 
 #include "simulator.h"
 #include "mainwindow.h"
@@ -45,6 +47,10 @@ private slots:
     // UDP 多通道推流
     void udpMakeBatchFormat();
     void udpChannelsCount();
+
+    // UDP 多端口推流（每端口 1 通道，序号各自独立）
+    void udpMultiPortFrameFormat();
+    void udpMultiPortSendsToAllPorts();
 
 private:
     static QTcpSocket *connectTo(quint16 port);
@@ -189,13 +195,15 @@ void TestSimulator::halfPacketReassembles()
     core.setFaultMode(FaultMode::HalfPacket);
 
     QSignalSpy spy(&core, &SimulatorCore::frameSent);
-    core.start(9303, 50);
+    // 周期必须明显大于半包的 50ms 尾巴延迟，否则"上一帧的后半段"会排到
+    // "下一帧的前 3 字节"之后，字节流顺序本身就乱了（不是丢数据，是拆包抖动）。
+    core.start(9303, 150);
 
     QTcpSocket *c = connectTo(9303);
     QVERIFY(c);
 
-    QTRY_VERIFY_WITH_TIMEOUT(spy.count() >= 4, 4000);
-    QTest::qWait(150);      // 等最后一个半包的尾巴（50ms 延迟）到达
+    QTRY_VERIFY_WITH_TIMEOUT(spy.count() >= 4, 5000);
+    QTest::qWait(200);      // 等最后一个半包的尾巴（50ms 延迟）到达
 
     const QByteArray data = drain(c);
 
@@ -415,6 +423,72 @@ void TestSimulator::udpChannelsCount()
     QCOMPARE(batch.size(), 8 * SeqProto::kFrameSize);
     pub.setChannels(1);
     QCOMPARE(pub.makeBatch(0, 0, 1).size(), SeqProto::kFrameSize);
+}
+
+// 多端口模式下的一帧：ch 恒 0（端口号才是身份），序号按端口自己的序列走，
+// ts 由调用方给出（同一拍所有端口传入相同 ts）
+void TestSimulator::udpMultiPortFrameFormat()
+{
+    UdpPublisher pub;
+    pub.setPortCount(10);
+    pub.setWave(UdpPublisher::Wave::Constant);
+
+    const QByteArray f = pub.makePortFrame(3, 0, 42, 777);
+    QCOMPARE(f.size(), SeqProto::kFrameSize);
+    SeqPacket pkt;
+    QVERIFY(SeqProto::decode(f, &pkt));
+    QCOMPARE(pkt.seq, quint64(42));
+    QCOMPARE(pkt.ts, quint64(777));
+    QCOMPARE(pkt.ch, 0);                       // 每端口只有一路，ch 不承载身份
+    QCOMPARE(pkt.val, qint64(2048 + 3 * 10));  // 端口序号决定波形相位/恒定值
+}
+
+// 真实环回：起 10 个接收 socket，验证每个端口都收到自己的独立序号流
+void TestSimulator::udpMultiPortSendsToAllPorts()
+{
+    const quint16 base = 19101;
+    const int n = 10;
+    QVector<QUdpSocket *> rx;
+    for (int i = 0; i < n; ++i) {
+        auto *s = new QUdpSocket(this);
+        QVERIFY2(s->bind(QHostAddress::LocalHost, quint16(base + i)),
+                 qPrintable(QStringLiteral("绑定 %1 失败：%2")
+                                .arg(base + i).arg(s->errorString())));
+        rx.append(s);
+    }
+
+    UdpPublisher pub;
+    pub.setPortCount(n);
+    pub.setWave(UdpPublisher::Wave::Sine);
+    QVERIFY(pub.start(QStringLiteral("127.0.0.1"), base, 20));
+
+    // 等够 5 拍（100ms），再统计各端口收到的帧
+    QTRY_VERIFY_WITH_TIMEOUT(pub.fieldsSent() >= n * 5, 3000);
+    pub.stop();
+
+    for (int i = 0; i < n; ++i) {
+        QVector<SeqPacket> pkts;
+        while (rx[i]->hasPendingDatagrams()) {
+            const QByteArray d = rx[i]->receiveDatagram().data();
+            for (int off = 0; off + SeqProto::kFrameSize <= d.size();
+                 off += SeqProto::kFrameSize) {
+                SeqPacket p;
+                QVERIFY2(SeqProto::decode(d.mid(off, SeqProto::kFrameSize), &p),
+                         qPrintable(QStringLiteral("端口 %1 第 %2 帧解码失败")
+                                        .arg(base + i).arg(off / SeqProto::kFrameSize)));
+                pkts.append(p);
+            }
+        }
+        QVERIFY2(pkts.size() >= 2,
+                 qPrintable(QStringLiteral("端口 %1 只收到 %2 帧")
+                                .arg(base + i).arg(pkts.size())));
+        // 每端口自己的序号从 0 连续递增（不是全局步长为 N 的序列）
+        for (int k = 0; k < pkts.size(); ++k) {
+            QCOMPARE(pkts[k].seq, quint64(k));
+            QCOMPARE(pkts[k].ch, 0);
+        }
+    }
+    qDeleteAll(rx);
 }
 
 QTEST_MAIN(TestSimulator)

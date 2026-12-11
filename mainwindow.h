@@ -51,7 +51,7 @@ private slots:
     void onAoGenerated();                 // 从站定时取 AO：按当前波形算一个值
 
 private:
-    enum class Mode { TcpPush = 0, MqttFarm, ModbusRtu, ModbusTcp, UdpPush };
+    enum class Mode { TcpPush = 0, MqttFarm, ModbusRtu, ModbusTcp, UdpPush, UdpMultiPush };
 
     void buildUi();
     void clearBackend();                  // 停掉并释放当前模式后端
@@ -59,6 +59,7 @@ private:
     bool startMqttFarm();
     bool startModbus(bool mbap);
     bool startUdpPush();
+    bool startUdpMultiPush();             // 多端口：每端口 1 通道，默认 9001-9010
     void setRunningUi(bool running);
     void appendLog(const QString &line);
     qint64 waveSample();                  // GUI 波形采样（给 Modbus 从站 AO 用）
@@ -100,11 +101,17 @@ private:
     QSpinBox *m_udpChannels = nullptr;
     QCheckBox *m_udpBundle = nullptr;
 
+    // ---- UDP 多端口推流参数（每端口 1 通道）----
+    QLineEdit *m_udpMTarget = nullptr;
+    QSpinBox  *m_udpMBasePort = nullptr;
+    QSpinBox  *m_udpMCount = nullptr;
+
     // ---- 各模式参数容器（按模式互斥显示）----
     QWidget *m_panelTcp = nullptr;
     QWidget *m_panelMqtt = nullptr;
     QWidget *m_panelModbus = nullptr;
     QWidget *m_panelUdp = nullptr;
+    QWidget *m_panelUdpMulti = nullptr;
 
     qint64 m_frames = 0;                  // 统一统计：已发帧/请求
     qint64 m_bad = 0;                     // 统一统计：坏帧

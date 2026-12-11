@@ -7,6 +7,7 @@
 #include <QLocale>
 #include <QTranslator>
 #include <QCommandLineParser>
+#include <QTimer>
 
 #include <cstdio>
 
@@ -55,8 +56,9 @@ int main(int argc, char *argv[])
     // 走 QCommandLineParser 解析，--kill-after/--kill-index 用于遗嘱（LWT）演示。
     QCommandLineParser parser;
     parser.setApplicationDescription(
-        QStringLiteral("光照模拟器：图形界面含 TCP 推流(Modbus帧)/MQTT 农场/Modbus RTU/TCP 从站/UDP 多通道；"
-                       "命令行可无界面跑 MQTT 农场、Modbus 从站或 UDP 多通道推流"));
+        QStringLiteral("光照模拟器：图形界面含 TCP 推流(Modbus帧)/MQTT 农场/Modbus RTU/TCP 从站/"
+                       "UDP 多通道/UDP 多端口；"
+                       "命令行可无界面跑 MQTT 农场、Modbus 从站、UDP 多通道或多端口推流"));
     parser.addHelpOption();
     QCommandLineOption mqttOpt(QStringList() << "mqtt",
         QStringLiteral("MQTT broker 地址 host:port（给此选项即进入无界面设备农场模式）"),
@@ -80,8 +82,8 @@ int main(int argc, char *argv[])
     QCommandLineOption autostartOpt(QStringList() << "autostart",
         QStringLiteral("GUI 启动后按当前模式自动开始（脚本化验证用）"));
     QCommandLineOption modeOpt(QStringList() << "mode",
-        QStringLiteral("GUI 启动时选工作模式 1~5（1 TCP推流 2 MQTT农场 3 Modbus RTU从站 "
-                       "4 Modbus TCP从站 5 UDP多通道），缺省 1"),
+        QStringLiteral("GUI 启动时选工作模式 1~6（1 TCP推流 2 MQTT农场 3 Modbus RTU从站 "
+                       "4 Modbus TCP从站 5 UDP多通道 6 UDP多端口），缺省 1"),
         QStringLiteral("n"), QStringLiteral("1"));
     QCommandLineOption udpOpt(QStringList() << "udp",
         QStringLiteral("UDP 多通道推流目标 host:port（给此选项即进入无界面 UDP 模式）"),
@@ -90,9 +92,15 @@ int main(int argc, char *argv[])
         QStringLiteral("UDP 推流通道数 1~8（默认 8）"), QStringLiteral("n"), QStringLiteral("8"));
     QCommandLineOption udpIntervalOpt(QStringList() << "udp-interval",
         QStringLiteral("UDP 推流间隔 ms（默认 100）"), QStringLiteral("ms"), QStringLiteral("100"));
+    QCommandLineOption udpMultiOpt(QStringList() << "udp-multi",
+        QStringLiteral("UDP 多端口推流目标 host:起始端口（每端口 1 通道，默认 9001~9010）"),
+        QStringLiteral("host:port"));
+    QCommandLineOption udpPortCountOpt(QStringList() << "udp-port-count",
+        QStringLiteral("配合 --udp-multi：端口个数（默认 10）"), QStringLiteral("n"), QStringLiteral("10"));
     parser.addOptions({mqttOpt, devicesOpt, intervalOpt, killAfterOpt, killIdxOpt,
                        modbusOpt, slaveIdOpt, mbapOpt, autostartOpt, modeOpt,
-                       udpOpt, udpChannelsOpt, udpIntervalOpt});
+                       udpOpt, udpChannelsOpt, udpIntervalOpt,
+                       udpMultiOpt, udpPortCountOpt});
     parser.process(normalizeArgs(a.arguments()));
 
     // Modbus RTU over TCP 从站：AOMonitor 主站轮询 → 这里回 03 响应
@@ -160,6 +168,35 @@ int main(int argc, char *argv[])
         if (!pub.start(host, port > 0 ? port : 9001,
                        qBound(10, parser.value(udpIntervalOpt).toInt(), 5000)))
             return 1;
+        return QApplication::exec();
+    }
+
+    // UDP 多端口推流：每个端口一条独立数据流（每端口 1 通道，ch 恒 0），
+    // 配合 AOMonitor 的「UDP多端口」数据源（该数据源按端口分流、绑 N 个 socket）
+    if (parser.isSet(udpMultiOpt)) {
+        const QString addr = parser.value(udpMultiOpt).trimmed();
+        const int colon = addr.lastIndexOf(QLatin1Char(':'));
+        const QString host = colon > 0 ? addr.left(colon) : addr;
+        const quint16 base = colon > 0 ? addr.mid(colon + 1).toUShort() : 9001;
+        UdpPublisher pub;
+        QObject::connect(&pub, &UdpPublisher::log, &a, [](const QString &line) {
+            fprintf(stdout, "%s\n", line.toUtf8().constData());
+            fflush(stdout);
+        });
+        pub.setPortCount(qBound(2, parser.value(udpPortCountOpt).toInt(), 32));
+        pub.setWave(UdpPublisher::Wave::Sine);
+        if (!pub.start(host, base > 0 ? base : 9001,
+                       qBound(10, parser.value(udpIntervalOpt).toInt(), 5000)))
+            return 1;
+        // 周期性打发送计数，便于脚本确认真的在发（UDP 无回执）
+        QTimer tick;
+        QObject::connect(&tick, &QTimer::timeout, &a, [&pub]() {
+            fprintf(stdout, "[udp] 已发数据报 %lld / SEQ 帧 %lld\n",
+                    static_cast<long long>(pub.framesSent()),
+                    static_cast<long long>(pub.fieldsSent()));
+            fflush(stdout);
+        });
+        tick.start(2000);
         return QApplication::exec();
     }
 

@@ -74,6 +74,8 @@ void MainWindow::buildUi()
                          static_cast<int>(Mode::ModbusTcp));
     m_modeCombo->addItem(QStringLiteral("5 · UDP 多通道推流（SEQ 二进制帧）"),
                          static_cast<int>(Mode::UdpPush));
+    m_modeCombo->addItem(QStringLiteral("6 · UDP 多端口推流（每端口 1 通道）"),
+                         static_cast<int>(Mode::UdpMultiPush));
     modeRow->addWidget(m_modeCombo, 1);
     root->addLayout(modeRow);
 
@@ -220,6 +222,47 @@ void MainWindow::buildUi()
     m_panelUdp->setProperty("wave",     QVariant::fromValue<QObject *>(udpWave));
     m_panelUdp->setProperty("interval", QVariant::fromValue<QObject *>(udpInterval));
 
+    // ---- 面板 6：UDP 多端口推流（每端口 1 通道，默认 9001-9010）----
+    m_panelUdpMulti = new QWidget;
+    auto *udpMForm = new QFormLayout(m_panelUdpMulti);
+    m_udpMTarget = new QLineEdit(QStringLiteral("127.0.0.1"));
+    m_udpMTarget->setObjectName("udpMTarget");
+    m_udpMBasePort = new QSpinBox;
+    m_udpMBasePort->setObjectName("spinUdpBasePort");
+    m_udpMBasePort->setRange(1024, 65500);
+    m_udpMBasePort->setValue(9001);
+    m_udpMCount = new QSpinBox;
+    m_udpMCount->setObjectName("spinUdpPortCount");
+    m_udpMCount->setRange(2, 32);
+    m_udpMCount->setValue(10);
+    m_udpMCount->setSuffix(QStringLiteral(" 个"));
+    auto *udpMWave = new QComboBox;
+    udpMWave->setObjectName("comboUdpMWave");
+    udpMWave->addItem(QStringLiteral("恒值"),       static_cast<int>(UdpPublisher::Wave::Constant));
+    udpMWave->addItem(QStringLiteral("正弦（昼夜）"), static_cast<int>(UdpPublisher::Wave::Sine));
+    udpMWave->addItem(QStringLiteral("阶跃（开关灯）"), static_cast<int>(UdpPublisher::Wave::Step));
+    udpMWave->addItem(QStringLiteral("噪声"),       static_cast<int>(UdpPublisher::Wave::Noise));
+    udpMWave->setCurrentIndex(udpMWave->findData(static_cast<int>(UdpPublisher::Wave::Sine)));
+    auto *udpMInterval = new QSpinBox;
+    udpMInterval->setObjectName("spinUdpMInterval");
+    udpMInterval->setRange(10, 5000);
+    udpMInterval->setValue(100);
+    udpMInterval->setSuffix(QStringLiteral(" ms"));
+    udpMForm->addRow(QStringLiteral("目标 IP"), m_udpMTarget);
+    udpMForm->addRow(QStringLiteral("起始端口"), m_udpMBasePort);
+    udpMForm->addRow(QStringLiteral("端口数"), m_udpMCount);
+    udpMForm->addRow(QStringLiteral("波形模式"), udpMWave);
+    udpMForm->addRow(QStringLiteral("发送间隔"), udpMInterval);
+    auto *udpHint = new QLabel(QStringLiteral(
+        "每个端口独立一个 socket、只发 1 个通道（ch=0）；<br>"
+        "序号按端口各自递增、ts 由同一毫秒时钟给出 → 收端可并排画。"));
+    udpHint->setWordWrap(true);
+    udpMForm->addRow(QString(), udpHint);
+    root->addWidget(m_panelUdpMulti);
+    m_panelUdpMulti->hide();
+    m_panelUdpMulti->setProperty("wave",     QVariant::fromValue<QObject *>(udpMWave));
+    m_panelUdpMulti->setProperty("interval", QVariant::fromValue<QObject *>(udpMInterval));
+
     // ---- 启动/停止 ----
     auto *btns = new QHBoxLayout;
     m_btnStart = new QPushButton(QStringLiteral("启动"));
@@ -286,6 +329,7 @@ void MainWindow::onModeChanged(int)
     m_panelMqtt->hide();
     m_panelModbus->hide();
     m_panelUdp->hide();
+    m_panelUdpMulti->hide();
     switch (m_mode) {
     case Mode::TcpPush:  m_panelTcp->show(); break;
     case Mode::MqttFarm: m_panelMqtt->show(); break;
@@ -303,12 +347,13 @@ void MainWindow::onModeChanged(int)
         }
         break;
     case Mode::UdpPush:  m_panelUdp->show(); break;
+    case Mode::UdpMultiPush: m_panelUdpMulti->show(); break;
     }
 }
 
 void MainWindow::selectMode(int mode)
 {
-    // 下拉编号从 1 起（1 · TCP 推流 … 5 · UDP 多通道），itemData 是 Mode 枚举 0~4
+    // 下拉编号从 1 起（1 · TCP 推流 … 6 · UDP 多端口），itemData 是 Mode 枚举 0~5
     const int want = mode - 1;
     for (int i = 0; i < m_modeCombo->count(); ++i) {
         if (m_modeCombo->itemData(i).toInt() != want)
@@ -328,6 +373,7 @@ void MainWindow::onStart()
     case Mode::ModbusRtu: ok = startModbus(false); break;
     case Mode::ModbusTcp: ok = startModbus(true); break;
     case Mode::UdpPush:  ok = startUdpPush(); break;
+    case Mode::UdpMultiPush: ok = startUdpMultiPush(); break;
     }
     if (ok) {
         m_running = true;
@@ -406,6 +452,7 @@ bool MainWindow::startUdpPush()
 {
     auto *wavew = qobject_cast<QComboBox *>(m_panelUdp->property("wave").value<QObject *>());
     auto *intw  = qobject_cast<QSpinBox *>(m_panelUdp->property("interval").value<QObject *>());
+    m_udp->setPortCount(1);              // 从"多端口"切回来时必须复位，否则会按端口数发
     m_udp->setChannels(m_udpChannels->value());
     m_udp->setWave(wavew ? static_cast<UdpPublisher::Wave>(wavew->currentData().toInt())
                          : UdpPublisher::Wave::Constant);
@@ -434,6 +481,39 @@ bool MainWindow::startUdpPush()
 void MainWindow::onUdpLog(const QString &line)
 {
     appendLog(line);
+}
+
+// 多端口：从起始端口起连续 N 个端口，每端口只发 1 个通道（ch 恒 0）。
+// 与「UDP 多通道」的区别是收端要绑 N 个 socket —— AOMonitor 的「UDP多端口」数据源
+// 就是按端口分流的：一个端口 = 一路采集，端口号即通道号。
+bool MainWindow::startUdpMultiPush()
+{
+    auto *wavew = qobject_cast<QComboBox *>(m_panelUdpMulti->property("wave").value<QObject *>());
+    auto *intw  = qobject_cast<QSpinBox *>(m_panelUdpMulti->property("interval").value<QObject *>());
+
+    m_udp->setPortCount(m_udpMCount->value());
+    m_udp->setWave(wavew ? static_cast<UdpPublisher::Wave>(wavew->currentData().toInt())
+                         : UdpPublisher::Wave::Constant);
+
+    const quint16 base = static_cast<quint16>(m_udpMBasePort->value());
+    if (!m_udp->start(m_udpMTarget->text().trimmed(), base, intw ? intw->value() : 100))
+        return false;
+
+    m_frames = 0;
+    m_bad = 0;
+    appendLog(QStringLiteral("UDP 多端口推流已启动 → %1:%2~%3（%4 端口，每端口 1 通道）")
+                  .arg(m_udpMTarget->text().trimmed())
+                  .arg(base).arg(quint32(base) + quint32(m_udpMCount->value()) - 1u)
+                  .arg(m_udpMCount->value()));
+
+    // UDP 无回执：只按定时器把发送计数刷到界面上
+    auto *statTimer = new QTimer(m_udp);
+    connect(statTimer, &QTimer::timeout, m_udp, [this]() {
+        m_lblFrames->setText(QString::number(m_udp->fieldsSent()));
+    });
+    statTimer->setInterval(500);
+    statTimer->start();
+    return true;
 }
 
 qint64 MainWindow::waveSample()
