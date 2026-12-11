@@ -4,10 +4,13 @@
 #include <QRegularExpression>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QComboBox>
 
 #include "simulator.h"
 #include "mainwindow.h"
 #include "modbusrtu.h"
+#include "udppublisher.h"
+#include "seqproto.h"
 
 /*
  * 测试策略：不做 mock，全部走真实 TCP 环回（127.0.0.1）。
@@ -37,6 +40,11 @@ private slots:
 
     // UI 集成冒烟
     void uiSmokeStartAndStream();
+    void uiModbusPortFollowsMode();
+
+    // UDP 多通道推流
+    void udpMakeBatchFormat();
+    void udpChannelsCount();
 
 private:
     static QTcpSocket *connectTo(quint16 port);
@@ -352,6 +360,61 @@ void TestSimulator::uiSmokeStartAndStream()
     QVERIFY(btnStart->isEnabled());
 
     delete c;
+}
+
+
+void TestSimulator::uiModbusPortFollowsMode()
+{
+    MainWindow w;
+    auto *port = w.findChild<QSpinBox *>(QStringLiteral("spinMbPort"));
+    QVERIFY(port);
+
+    // 3 = Modbus RTU 从站（RTU over TCP）→ 端口自动 9502
+    w.selectMode(3);
+    QCOMPARE(port->value(), 9502);
+
+    // 4 = Modbus TCP 从站（MBAP）→ 9503
+    w.selectMode(4);
+    QCOMPARE(port->value(), 9503);
+
+    // 手填过的端口不被覆盖
+    port->setValue(5020);
+    w.selectMode(3);
+    QCOMPARE(port->value(), 5020);
+}
+
+
+void TestSimulator::udpMakeBatchFormat()
+{
+    UdpPublisher pub;
+    pub.setChannels(3);
+    pub.setWave(UdpPublisher::Wave::Constant);
+    const quint64 seqBase = 100, ts = 12345;
+    const QByteArray batch = pub.makeBatch(0, seqBase, ts);
+    // 3 帧 × 23 字节
+    QCOMPARE(batch.size(), 3 * SeqProto::kFrameSize);
+    // 恒值模式：CH0=2048, CH1=2058, CH2=2068；seq 递增，ts 统一
+    for (int ch = 0; ch < 3; ++ch) {
+        SeqPacket pkt;
+        bool ok = SeqProto::decode(batch.mid(ch * SeqProto::kFrameSize,
+                                             SeqProto::kFrameSize), &pkt);
+        QVERIFY(ok);
+        QCOMPARE(pkt.seq, seqBase + quint64(ch));
+        QCOMPARE(pkt.ts, ts);
+        QCOMPARE(pkt.ch, ch);
+        QCOMPARE(pkt.val, qint64(2048 + ch * 10));
+    }
+}
+
+void TestSimulator::udpChannelsCount()
+{
+    UdpPublisher pub;
+    pub.setChannels(8);
+    pub.setWave(UdpPublisher::Wave::Constant);
+    const QByteArray batch = pub.makeBatch(7, 0, 1);
+    QCOMPARE(batch.size(), 8 * SeqProto::kFrameSize);
+    pub.setChannels(1);
+    QCOMPARE(pub.makeBatch(0, 0, 1).size(), SeqProto::kFrameSize);
 }
 
 QTEST_MAIN(TestSimulator)

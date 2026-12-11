@@ -1,10 +1,19 @@
-# AOSimulator — 光照采集模拟器（TCP / MQTT / Modbus）
+# AOSimulator — 光照采集模拟器（TCP / MQTT / Modbus / UDP）
 
-没有硬件时，用它模拟 STM32 光照采集，联调/压测上位机 AOMonitor。**一个图形界面集成四种工作模式**，也可命令行无界面跑 MQTT 农场或 Modbus 从站。
+没有硬件时，用它模拟 STM32 光照采集，联调/压测上位机 AOMonitor。**一个图形界面集成五种工作模式**，也可命令行无界面跑 MQTT 农场、Modbus 从站或 UDP 多通道推流。
 
 ![运行中](docs/ui-running.png)
 
-## 图形界面的四种模式
+## 下载即用（Windows x64 免安装）
+
+| 版本 | 内容 | 链接 |
+|---|---|---|
+| **v1.1.0**（最新） | 五种模式 + Modbus 从站默认端口按链路分流 + 波形默认正弦 | [AOSimulator-1.1.0-win64.zip](https://github.com/carson631/AOSimulator/releases/latest) |
+| v1.0.0 | 首个可运行版本（TCP 推流 + MQTT 农场） | [releases](https://github.com/carson631/AOSimulator/releases) |
+
+解压后双击 `AOSimulator.exe` 即可，Qt 运行库已随包。
+
+## 图形界面的五种模式
 
 顶部「工作模式」下拉切换，切模式前需先停止当前模式：
 
@@ -12,10 +21,18 @@
 |---|---|---|---|
 | 1 · TCP 推流（Modbus RTU 帧） | 从站**主动推** | 数据源 TCP + 链路 RTU，**不必点轮询** | 看实时波形；最省事 |
 | 2 · MQTT 设备农场 | N 台设备连 broker | AOMonitor 网关卡片订阅 / `mosquitto_sub` | 多设备并发、LWT、离线补发 |
-| 3 · Modbus RTU 从站 | 被动应答（RTU over TCP） | 数据源 TCP + 链路 RTU，**要点轮询** | 测主站轮询/超时重发 |
-| 4 · Modbus TCP 从站 | 被动应答（MBAP） | 数据源 TCP + 链路 TCP/MBAP，**要点轮询** | 测标准 Modbus TCP |
+| 3 · Modbus RTU 从站 | 被动应答（RTU over TCP，**默认端口 9502**） | 数据源 TCP + 链路 RTU，**要点轮询** | 测主站轮询/超时重发 |
+| 4 · Modbus TCP 从站 | 被动应答（MBAP，**默认端口 9503**） | 数据源 TCP + 链路 TCP/MBAP，**要点轮询** | 测标准 Modbus TCP |
+| 5 · UDP 多通道推流 | 8 通道**主动推** UDP | AOMonitor「多通道 UDP 采集」卡片点启动 | 多通道并发、过滤/加工/入库 |
+
+模式 3/4 共用同一个参数面板，**监听端口随模式自动切**（RTU→9502、MBAP→9503），手填过的端口不会被覆盖。
+启动时想直接落到某个模式，用 `--mode N`（1~5，配合 `--autostart` 可脚本化跑起来）。
 
 模式 1 与模式 3/4 的区别：**推流不用轮询，从站必须轮询**。之前截图里「全是异常和坏帧」的根因就是拿老 ASCII 推流接到了 Modbus 解析器——现在推流也发 Modbus 帧，两种都对得上。
+
+![模式 3 · Modbus RTU 从站](docs/ui-modbus-rtu.png)
+
+> 上图为 `AOSimulator.exe --mode 3 --autostart`：模式选 3、监听端口自动落在 **9502**、波形默认正弦，启动后日志里明确打印 `从站已启动 0.0.0.0:9502 · slave=1 · 寄存器 0 = AO · RTU over TCP`。切到模式 4 端口会自动变 9503。
 
 ## 协议（TCP 推流模式）
 
@@ -33,10 +50,12 @@ Modbus RTU `03` 读保持寄存器**响应帧**，7 字节，CRC16(0xA001)：
 
 ## 波形模式
 
+三个面板（TCP 推流 / Modbus 从站 / UDP 推流）各有一个波形下拉，**默认都是正弦**——打开就有曲线看，不用先改成恒值。
+
 | 模式 | 行为 | 用途 |
 |---|---|---|
 | 恒值 2048 | 固定 2048 | 验证帧格式与计数 |
-| 正弦 | 2048±2047，10 秒周期 | 模拟昼夜光照，肉眼看曲线 |
+| 正弦（默认） | 2048±2047，10 秒周期 | 模拟昼夜光照，肉眼看曲线 |
 | 阶跃 | 每 5 秒在 500/3500 跳变 | 模拟开关灯，验证跳变处理 |
 | 正弦+噪声 | 正弦 ±100 随机抖动 | 验证滤波/降采样 |
 
@@ -51,18 +70,51 @@ Modbus RTU `03` 读保持寄存器**响应帧**，7 字节，CRC16(0xA001)：
 
 ## 命令行（无界面）
 
-GUI 四模式都能点。命令行保留两种适合脚本化的模式：
+GUI 五模式都能点。命令行保留适合脚本化的三种：
 
 ```bash
 # MQTT 设备农场
 ./build/AOSimulator.exe --mqtt 192.168.5.50:1883 --devices 3 --interval 200
-# Modbus RTU over TCP 从站
-./build/AOSimulator.exe --modbus 9502 --slave-id 1
-# Modbus TCP（MBAP）从站
-./build/AOSimulator.exe --modbus 9502 --slave-id 1 --mbap
+# Modbus RTU over TCP 从站（缺省端口 9502）
+./build/AOSimulator.exe --modbus --slave-id 1
+# Modbus TCP（MBAP）从站（缺省端口 9503）
+./build/AOSimulator.exe --modbus --slave-id 1 --mbap
+# UDP 多通道推流（8 通道，100ms 一拍 → AOMonitor 的 9001 端口）
+./build/AOSimulator.exe --udp 127.0.0.1:9001 --udp-channels 8 --udp-interval 100
 # GUI 启动即按当前模式开始（默认模式 1 推流）
 ./build/AOSimulator.exe --autostart
+# GUI 直接落到指定模式（1 TCP推流 / 2 MQTT农场 / 3 Modbus RTU从站 / 4 Modbus TCP从站 / 5 UDP多通道）
+./build/AOSimulator.exe --mode 3
 ```
+
+`--modbus` 的端口是**可省**的：不写就按链路取默认（RTU 9502 / MBAP 9503），要指定就写数字：
+
+```bash
+./build/AOSimulator.exe --modbus                    # RTU over TCP · 9502
+./build/AOSimulator.exe --modbus --mbap             # MBAP · 9503
+./build/AOSimulator.exe --modbus 9600 --mbap        # MBAP · 9600
+```
+
+> 踩坑：`QCommandLineParser` 里带值的选项会**吞掉紧随其后的 token**，`--modbus --mbap` 曾把 `--mbap` 当成端口值，结果从站静悄悄退回 RTU + 9502（日志里看不出报错，只是端口和链路都不对）。现在 `main.cpp` 先把参数规范化（后面不是数字就补成 `--modbus=0`）再交给解析器，三种写法都验过。
+
+## UDP 多通道推流协议（SEQ 二进制）
+
+**SEQ 二进制定长帧 23 字节**（小端序），一拍把所有通道打包进一个 UDP 数据报（默认「合并包」）：
+
+| 偏移 | 长度 | 字段 | 说明 |
+|---|---|---|---|
+| 0 | 2 | magic | `A5 5A` 同步头 |
+| 2 | 8 | seq | uint64 全局序号，一拍 N 通道占 seqBase..+N-1 |
+| 10 | 8 | ts | uint64 统一时标（毫秒），**同一拍所有通道共享** |
+| 18 | 1 | ch | 通道 0~7 |
+| 19 | 2 | val | uint16 采样值 0~4095 |
+| 21 | 2 | crc | uint16 CRC16-IBM(0xA001)，覆盖前 21 字节 |
+
+- 4 种波形（恒值/正弦/阶跃/噪声），通道间错相，不会齐刷刷同步
+- 默认 `127.0.0.1:9001`，100ms 一拍；可切「独立包」（每通道一个数据报）
+- seq 全局递增 + 统一 ts：收端据此查丢包乱序、按时标对齐同刻多通道值
+
+AOMonitor 侧接到后：RX 线程 CRC 校验/序号校验 → SPSC 分流 → worker 线程池范围校验/死区/滑动统计 → 按时标对齐 → 8 曲线（X 轴 ts）+ 统计表 → 入库 `multich_log`。
 
 ## 构建 / 运行
 

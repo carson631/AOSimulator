@@ -21,6 +21,10 @@ qt_add_executable(AOSimulator
     modbusrtu.h
     modbusslaveserver.cpp
     modbusslaveserver.h
+    udppublisher.cpp
+    udppublisher.h
+    seqproto.cpp
+    seqproto.h
 )
 
 qt_add_translations(
@@ -50,6 +54,10 @@ qt_add_executable(aosimulator_tests
     devicefarm.h
     mqttclient.cpp
     mqttclient.h
+    udppublisher.cpp
+    udppublisher.h
+    seqproto.cpp
+    seqproto.h
     mainwindow.cpp
     mainwindow.h
     mainwindow.ui

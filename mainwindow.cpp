@@ -1,8 +1,10 @@
 #include "mainwindow.h"
 #include "ui_mainwindow.h"
 #include "modbusslaveserver.h"
+#include "udppublisher.h"
 
 #include <QComboBox>
+#include <QCheckBox>
 #include <QRandomGenerator>
 #include <QFormLayout>
 #include <QHBoxLayout>
@@ -11,6 +13,7 @@
 #include <QListWidget>
 #include <QPushButton>
 #include <QSpinBox>
+#include <QTimer>
 #include <QTime>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -19,10 +22,13 @@ MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
     , ui(new Ui::MainWindow)
     , m_core(new SimulatorCore(this))
+    , m_udp(new UdpPublisher(this))
 {
     ui->setupUi(this);          // Qt Creator 模板自带的菜单栏/状态栏壳
     buildUi();
     m_waveClock.start();
+
+    connect(m_udp, &UdpPublisher::log, this, &MainWindow::onUdpLog);
 
     connect(m_core, &SimulatorCore::statusMessage, this, &MainWindow::onStatus);
     connect(m_core, &SimulatorCore::clientCountChanged, this, [this](int n) {
@@ -66,6 +72,8 @@ void MainWindow::buildUi()
                          static_cast<int>(Mode::ModbusRtu));
     m_modeCombo->addItem(QStringLiteral("4 · Modbus TCP 从站（MBAP）"),
                          static_cast<int>(Mode::ModbusTcp));
+    m_modeCombo->addItem(QStringLiteral("5 · UDP 多通道推流（SEQ 二进制帧）"),
+                         static_cast<int>(Mode::UdpPush));
     modeRow->addWidget(m_modeCombo, 1);
     root->addLayout(modeRow);
 
@@ -91,6 +99,7 @@ void MainWindow::buildUi()
     m_wave->addItem(QStringLiteral("正弦（昼夜光照）"), static_cast<int>(WaveMode::Sine));
     m_wave->addItem(QStringLiteral("阶跃（开关灯）"),   static_cast<int>(WaveMode::Step));
     m_wave->addItem(QStringLiteral("正弦+噪声"),       static_cast<int>(WaveMode::Noise));
+    m_wave->setCurrentIndex(m_wave->findData(static_cast<int>(WaveMode::Sine)));  // 默认正弦
     m_fault = new QComboBox;
     m_fault->setObjectName("comboFault");
     m_fault->addItem(QStringLiteral("无（正常发帧）"),     static_cast<int>(FaultMode::None));
@@ -139,7 +148,10 @@ void MainWindow::buildUi()
     auto *mbPort = new QSpinBox;
     mbPort->setObjectName("spinMbPort");
     mbPort->setRange(1024, 65535);
+    // 端口默认值随工作模式联动：3 · RTU over TCP → 9502，4 · Modbus TCP(MBAP) → 9503
     mbPort->setValue(9502);
+    mbPort->setToolTip(QStringLiteral("RTU over TCP 默认 9502，Modbus TCP(MBAP) 默认 9503；"
+                                      "切换工作模式会自动改，手填过的值不会被覆盖"));
     auto *mbSlaveId = new QSpinBox;
     mbSlaveId->setObjectName("spinMbSlaveId");
     mbSlaveId->setRange(1, 247);
@@ -155,6 +167,7 @@ void MainWindow::buildUi()
     mbWave->addItem(QStringLiteral("正弦（昼夜光照）"), static_cast<int>(WaveMode::Sine));
     mbWave->addItem(QStringLiteral("阶跃（开关灯）"),   static_cast<int>(WaveMode::Step));
     mbWave->addItem(QStringLiteral("正弦+噪声"),       static_cast<int>(WaveMode::Noise));
+    mbWave->setCurrentIndex(mbWave->findData(static_cast<int>(WaveMode::Sine)));  // 默认正弦
     mbForm->addRow(QStringLiteral("监听端口"), mbPort);
     mbForm->addRow(QStringLiteral("从站地址"), mbSlaveId);
     mbForm->addRow(QStringLiteral("AO 刷新"), mbInterval);
@@ -167,6 +180,45 @@ void MainWindow::buildUi()
     m_panelModbus->setProperty("slaveId",QVariant::fromValue<QObject *>(mbSlaveId));
     m_panelModbus->setProperty("interval",QVariant::fromValue<QObject *>(mbInterval));
     m_panelModbus->setProperty("wave",   QVariant::fromValue<QObject *>(mbWave));
+
+    // ---- 面板 5：UDP 多通道推流 ----
+    m_panelUdp = new QWidget;
+    auto *udpForm = new QFormLayout(m_panelUdp);
+    m_udpTarget = new QLineEdit(QStringLiteral("127.0.0.1"));
+    m_udpTarget->setObjectName("udpTarget");
+    m_udpPort = new QSpinBox;
+    m_udpPort->setObjectName("spinUdpPort");
+    m_udpPort->setRange(1024, 65535);
+    m_udpPort->setValue(9001);
+    m_udpChannels = new QSpinBox;
+    m_udpChannels->setObjectName("spinUdpChannels");
+    m_udpChannels->setRange(1, 8);
+    m_udpChannels->setValue(8);
+    m_udpBundle = new QCheckBox(QStringLiteral("合并包（一包 8 帧，默认开）"));
+    m_udpBundle->setObjectName("checkUdpBundle");
+    m_udpBundle->setChecked(true);
+    auto *udpWave = new QComboBox;
+    udpWave->setObjectName("comboUdpWave");
+    udpWave->addItem(QStringLiteral("恒值"),       static_cast<int>(UdpPublisher::Wave::Constant));
+    udpWave->addItem(QStringLiteral("正弦（昼夜）"), static_cast<int>(UdpPublisher::Wave::Sine));
+    udpWave->addItem(QStringLiteral("阶跃（开关灯）"), static_cast<int>(UdpPublisher::Wave::Step));
+    udpWave->addItem(QStringLiteral("噪声"),       static_cast<int>(UdpPublisher::Wave::Noise));
+    udpWave->setCurrentIndex(udpWave->findData(static_cast<int>(UdpPublisher::Wave::Sine)));  // 默认正弦
+    auto *udpInterval = new QSpinBox;
+    udpInterval->setObjectName("spinUdpInterval");
+    udpInterval->setRange(10, 5000);
+    udpInterval->setValue(100);
+    udpInterval->setSuffix(QStringLiteral(" ms"));
+    udpForm->addRow(QStringLiteral("目标 IP"), m_udpTarget);
+    udpForm->addRow(QStringLiteral("目标端口"), m_udpPort);
+    udpForm->addRow(QStringLiteral("通道数"), m_udpChannels);
+    udpForm->addRow(QStringLiteral("打包方式"), m_udpBundle);
+    udpForm->addRow(QStringLiteral("波形模式"), udpWave);
+    udpForm->addRow(QStringLiteral("发送间隔"), udpInterval);
+    root->addWidget(m_panelUdp);
+    m_panelUdp->hide();
+    m_panelUdp->setProperty("wave",     QVariant::fromValue<QObject *>(udpWave));
+    m_panelUdp->setProperty("interval", QVariant::fromValue<QObject *>(udpInterval));
 
     // ---- 启动/停止 ----
     auto *btns = new QHBoxLayout;
@@ -233,11 +285,37 @@ void MainWindow::onModeChanged(int)
     m_panelTcp->hide();
     m_panelMqtt->hide();
     m_panelModbus->hide();
+    m_panelUdp->hide();
     switch (m_mode) {
     case Mode::TcpPush:  m_panelTcp->show(); break;
     case Mode::MqttFarm: m_panelMqtt->show(); break;
     case Mode::ModbusRtu:
-    case Mode::ModbusTcp: m_panelModbus->show(); break;
+    case Mode::ModbusTcp:
+        m_panelModbus->show();
+        // 端口跟着链路走：RTU over TCP = 9502，MBAP = 9503。
+        // 只在当前值仍是某个默认值时才切，用户手填过的端口不动。
+        if (auto *portw = qobject_cast<QSpinBox *>(
+                m_panelModbus->property("port").value<QObject *>())) {
+            const int want = (m_mode == Mode::ModbusTcp) ? 9503 : 9502;
+            const int now  = portw->value();
+            if (now == 9502 || now == 9503)
+                portw->setValue(want);
+        }
+        break;
+    case Mode::UdpPush:  m_panelUdp->show(); break;
+    }
+}
+
+void MainWindow::selectMode(int mode)
+{
+    // 下拉编号从 1 起（1 · TCP 推流 … 5 · UDP 多通道），itemData 是 Mode 枚举 0~4
+    const int want = mode - 1;
+    for (int i = 0; i < m_modeCombo->count(); ++i) {
+        if (m_modeCombo->itemData(i).toInt() != want)
+            continue;
+        m_modeCombo->setCurrentIndex(i);
+        onModeChanged(i);
+        return;
     }
 }
 
@@ -249,6 +327,7 @@ void MainWindow::onStart()
     case Mode::MqttFarm: ok = startMqttFarm(); break;
     case Mode::ModbusRtu: ok = startModbus(false); break;
     case Mode::ModbusTcp: ok = startModbus(true); break;
+    case Mode::UdpPush:  ok = startUdpPush(); break;
     }
     if (ok) {
         m_running = true;
@@ -322,6 +401,41 @@ bool MainWindow::startModbus(bool mbap)
     return true;
 }
 
+
+bool MainWindow::startUdpPush()
+{
+    auto *wavew = qobject_cast<QComboBox *>(m_panelUdp->property("wave").value<QObject *>());
+    auto *intw  = qobject_cast<QSpinBox *>(m_panelUdp->property("interval").value<QObject *>());
+    m_udp->setChannels(m_udpChannels->value());
+    m_udp->setWave(wavew ? static_cast<UdpPublisher::Wave>(wavew->currentData().toInt())
+                         : UdpPublisher::Wave::Constant);
+    m_udp->setBundle(m_udpBundle->isChecked());
+    m_udp->setSlaveId(m_slaveId->value());
+
+    const bool ok = m_udp->start(m_udpTarget->text().trimmed(),
+                                 static_cast<quint16>(m_udpPort->value()),
+                                 intw ? intw->value() : 100);
+    if (!ok) return false;
+    m_frames = 0;
+    m_bad = 0;
+    appendLog(QStringLiteral("UDP 多通道推流已启动 → %1:%2（%3 通道）")
+                  .arg(m_udpTarget->text().trimmed()).arg(m_udpPort->value())
+                  .arg(m_udpChannels->value()));
+    // UDP 无回执，用定时器刷发送计数（publisher 自己按 tick 发，这里只统计显示）
+    auto *statTimer = new QTimer(m_udp);
+    connect(statTimer, &QTimer::timeout, m_udp, [this]() {
+        m_lblFrames->setText(QString::number(m_udp->fieldsSent()));
+    });
+    statTimer->setInterval(500);
+    statTimer->start();
+    return true;
+}
+
+void MainWindow::onUdpLog(const QString &line)
+{
+    appendLog(line);
+}
+
 qint64 MainWindow::waveSample()
 {
     const qint64 t = m_waveClock.elapsed();
@@ -361,6 +475,8 @@ void MainWindow::clearBackend()
         m_slave->deleteLater();
         m_slave = nullptr;
     }
+    if (m_udp && m_udp->isRunning())
+        m_udp->stop();
 }
 
 void MainWindow::setRunningUi(bool running)
@@ -376,7 +492,7 @@ void MainWindow::setRunningUi(bool running)
     m_btnStop->setEnabled(running);
     m_fault->setEnabled(!running);
     m_wave->setEnabled(!running);
-    for (QWidget *panel : {m_panelTcp, m_panelMqtt, m_panelModbus}) {
+    for (QWidget *panel : {m_panelTcp, m_panelMqtt, m_panelModbus, m_panelUdp}) {
         for (QObject *o : panel->children()) {
             if (auto *w = qobject_cast<QWidget *>(o)) w->setEnabled(!running);
         }

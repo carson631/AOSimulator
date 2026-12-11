@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 #include "devicefarm.h"
 #include "modbusslaveserver.h"
+#include "udppublisher.h"
 
 #include <QApplication>
 #include <QLocale>
@@ -8,6 +9,33 @@
 #include <QCommandLineParser>
 
 #include <cstdio>
+
+// --modbus 的端口是「可省」的：`--modbus` 后紧跟的若不是数字（比如 `--mbap`、
+// `--slave-id`），QCommandLineParser 会把那个选项当成端口值吞掉，
+// 导致后面的 --mbap 失效、从站悄悄退回 RTU + 9502。这里先规范化：
+// 没有数字端口时补成 `--modbus=0`，让解析器明确看到「没给端口」。
+static QStringList normalizeArgs(const QStringList &in)
+{
+    QStringList out;
+    for (int i = 0; i < in.size(); ++i) {
+        const QString &arg = in.at(i);
+        if (arg == QLatin1String("--modbus")) {
+            bool nextIsPort = false;
+            if (i + 1 < in.size()) {
+                const QString &next = in.at(i + 1);
+                if (!next.startsWith(QLatin1Char('-')) && !next.trimmed().isEmpty()) {
+                    bool ok = false;
+                    next.toUShort(&ok);
+                    nextIsPort = ok;
+                }
+            }
+            out << (nextIsPort ? arg : arg + QLatin1String("=0"));
+            continue;
+        }
+        out << arg;
+    }
+    return out;
+}
 
 int main(int argc, char *argv[])
 {
@@ -27,8 +55,8 @@ int main(int argc, char *argv[])
     // 走 QCommandLineParser 解析，--kill-after/--kill-index 用于遗嘱（LWT）演示。
     QCommandLineParser parser;
     parser.setApplicationDescription(
-        QStringLiteral("光照模拟器：图形界面含 TCP 推流(Modbus帧)/MQTT 农场/Modbus RTU/TCP 从站；"
-                       "命令行可无界面跑 MQTT 农场或 Modbus 从站"));
+        QStringLiteral("光照模拟器：图形界面含 TCP 推流(Modbus帧)/MQTT 农场/Modbus RTU/TCP 从站/UDP 多通道；"
+                       "命令行可无界面跑 MQTT 农场、Modbus 从站或 UDP 多通道推流"));
     parser.addHelpOption();
     QCommandLineOption mqttOpt(QStringList() << "mqtt",
         QStringLiteral("MQTT broker 地址 host:port（给此选项即进入无界面设备农场模式）"),
@@ -42,7 +70,8 @@ int main(int argc, char *argv[])
     QCommandLineOption killIdxOpt(QStringList() << "kill-index",
         QStringLiteral("崩溃的设备序号（默认 0）"), QStringLiteral("i"), QStringLiteral("0"));
     QCommandLineOption modbusOpt(QStringList() << "modbus",
-        QStringLiteral("Modbus RTU 从站监听端口（给此选项即进入无界面从站模式，默认 9502）"),
+        QStringLiteral("Modbus 从站监听端口（给此选项即进入无界面从站模式；"
+                       "缺省端口：RTU over TCP = 9502，加 --mbap = 9503）"),
         QStringLiteral("port"));
     QCommandLineOption slaveIdOpt(QStringList() << "slave-id",
         QStringLiteral("Modbus 从站地址 1~247（默认 1）"), QStringLiteral("id"), QStringLiteral("1"));
@@ -50,9 +79,21 @@ int main(int argc, char *argv[])
         QStringLiteral("配合 --modbus：走标准 Modbus TCP（7B MBAP 头），默认 RTU over TCP"));
     QCommandLineOption autostartOpt(QStringList() << "autostart",
         QStringLiteral("GUI 启动后按当前模式自动开始（脚本化验证用）"));
+    QCommandLineOption modeOpt(QStringList() << "mode",
+        QStringLiteral("GUI 启动时选工作模式 1~5（1 TCP推流 2 MQTT农场 3 Modbus RTU从站 "
+                       "4 Modbus TCP从站 5 UDP多通道），缺省 1"),
+        QStringLiteral("n"), QStringLiteral("1"));
+    QCommandLineOption udpOpt(QStringList() << "udp",
+        QStringLiteral("UDP 多通道推流目标 host:port（给此选项即进入无界面 UDP 模式）"),
+        QStringLiteral("host:port"));
+    QCommandLineOption udpChannelsOpt(QStringList() << "udp-channels",
+        QStringLiteral("UDP 推流通道数 1~8（默认 8）"), QStringLiteral("n"), QStringLiteral("8"));
+    QCommandLineOption udpIntervalOpt(QStringList() << "udp-interval",
+        QStringLiteral("UDP 推流间隔 ms（默认 100）"), QStringLiteral("ms"), QStringLiteral("100"));
     parser.addOptions({mqttOpt, devicesOpt, intervalOpt, killAfterOpt, killIdxOpt,
-                       modbusOpt, slaveIdOpt, mbapOpt, autostartOpt});
-    parser.process(a);
+                       modbusOpt, slaveIdOpt, mbapOpt, autostartOpt, modeOpt,
+                       udpOpt, udpChannelsOpt, udpIntervalOpt});
+    parser.process(normalizeArgs(a.arguments()));
 
     // Modbus RTU over TCP 从站：AOMonitor 主站轮询 → 这里回 03 响应
     if (parser.isSet(modbusOpt)) {
@@ -60,9 +101,12 @@ int main(int argc, char *argv[])
         const QString mv = parser.value(modbusOpt).trimmed();
         const int colon = mv.lastIndexOf(QLatin1Char(':'));
         const quint16 port = (colon >= 0 ? mv.mid(colon + 1) : mv).toUShort();
-        cfg.port = port > 0 ? port : 9502;
+        const bool mbap = parser.isSet(mbapOpt);
+        // 不给端口时按链路类型取默认：RTU over TCP = 9502，标准 Modbus TCP(MBAP) = 9503。
+        // 两条默认错开，方便同时起两个从站/AOMonitor 两条链路互不打架。
+        cfg.port = port > 0 ? port : (mbap ? 9503 : 9502);
         cfg.slaveId = static_cast<quint8>(qBound(1, parser.value(slaveIdOpt).toInt(), 247));
-        cfg.mbap = parser.isSet(mbapOpt);
+        cfg.mbap = mbap;
 
         ModbusSlaveServer server(cfg);
         QObject::connect(&server, &ModbusSlaveServer::log, &a, [](const QString &line) {
@@ -100,7 +144,28 @@ int main(int argc, char *argv[])
         return QApplication::exec();
     }
 
+    // UDP 多通道推流：向 host:port 发 SEQ 二进制帧，配合 AOMonitor 的并发 UDP 采集
+    if (parser.isSet(udpOpt)) {
+        const QString addr = parser.value(udpOpt).trimmed();
+        const int colon = addr.lastIndexOf(QLatin1Char(':'));
+        const QString host = colon > 0 ? addr.left(colon) : addr;
+        const quint16 port = colon > 0 ? addr.mid(colon + 1).toUShort() : 9001;
+        UdpPublisher pub;
+        QObject::connect(&pub, &UdpPublisher::log, &a, [](const QString &line) {
+            fprintf(stdout, "%s\n", line.toUtf8().constData());
+            fflush(stdout);
+        });
+        pub.setChannels(qBound(1, parser.value(udpChannelsOpt).toInt(), 8));
+        pub.setWave(UdpPublisher::Wave::Sine);
+        if (!pub.start(host, port > 0 ? port : 9001,
+                       qBound(10, parser.value(udpIntervalOpt).toInt(), 5000)))
+            return 1;
+        return QApplication::exec();
+    }
+
     MainWindow w;
+    if (parser.isSet(modeOpt))
+        w.selectMode(parser.value(modeOpt).toInt());
     w.show();
     if (parser.isSet(autostartOpt))
         w.startWithDefaults();
